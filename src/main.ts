@@ -72,9 +72,14 @@ import {
 	LIVE_WALLBOX_STATES,
 	IDLE_RELEASE_DELAY_MS,
 	START_CHARGE_CURRENT,
+	DEFAULT_SUPPLY_LIMIT_IMPORT_MINUTES,
+	DEFAULT_SUPPLY_LIMIT_IMPORT_THRESHOLD,
+	DEFAULT_SUPPLY_LIMIT_RELAX_RATE,
+	SUPPLY_LIMIT_RANGES,
+	supplyLimitReleasePower,
 	type TotalCurrentAllocation,
 	type TotalCurrentParticipant,
-	PHASE_VOLTAGE,
+	type SupplyLimitOptions,
 	type SupplyLimitState,
 	updateSupplyLimit,
 	parseRfidCardsV1,
@@ -127,12 +132,14 @@ let maxAmpTotal = 0;
 let chargeManagerBatteryMode: BatteryMode = "priority";
 let chargeManagerBatterySocHysteresis = 0;
 let chargeManagerBatterySocMaxAgeSeconds = 0;
-// learned supply limit of the installation, see updateSupplyLimit; lives in memory only
-let supplyLimitState: SupplyLimitState = { limit: null, importCycles: 0 };
 let chargeManagerGridMode: GridInputMode = "pvAndConsumption";
 let gridPowerStateId = "";
 let gridMeterOptions: GridMeterOptions = { negate: false, ackOnly: false };
 let gridPowerMaxAgeSeconds = 0;
+// supply limit from the grid import (PV/consumption mode only); null while it is off
+let supplyLimitOptions: SupplyLimitOptions | null = null;
+// learned supply limit of the installation, see updateSupplyLimit; lives in memory only
+let supplyLimitState: SupplyLimitState = { limit: null, importCycles: 0 };
 
 class go_e_charger extends utils.Adapter {
 	private projectUtils = new ProjectUtils(this);
@@ -140,7 +147,7 @@ class go_e_charger extends utils.Adapter {
 	wallboxInfoList: IWallboxInfo[] = [];
 	private stateMachineTimeout: ioBroker.Timeout | undefined;
 	private isUnloading = false;
-	/** Last accepted reading of the grid meter state (grid meter mode only) */
+	/** Last accepted reading of the grid power state (grid meter mode, or the supply limit) */
 	private gridMeterSample: GridMeterSample | null = null;
 	/** Reason of the last grid meter check in the ChargeManager cycle, so a change is logged only once */
 	private gridMeterReason: GridMeterReading["reason"] | null = null;
@@ -513,8 +520,9 @@ class go_e_charger extends utils.Adapter {
 	 */
 	private onStateChange(id: string, state: ioBroker.State | null | undefined): void {
 		try {
-			// the grid meter is a foreign state, so it is handled before the own (ack=false) settings
-			if (chargeManagerGridMode === "gridMeter" && id === gridPowerStateId) {
+			// the grid power is a foreign state, so it is handled before the own (ack=false) settings;
+			// the ID is only set while the grid meter mode or the supply limit uses it
+			if (gridPowerStateId && id === gridPowerStateId) {
 				this.updateGridMeterSample(state, "update");
 				return;
 			}
@@ -996,9 +1004,10 @@ class go_e_charger extends utils.Adapter {
 	} // END StateMachine
 
 	/**
-	 * Resolves the ChargeManager surplus input mode and, in the grid meter mode, subscribes to the
-	 * grid power state and reads its current value. Without a grid meter configuration nothing
-	 * changes: the PV generation and household consumption states are read as before.
+	 * Resolves the ChargeManager surplus input mode and subscribes to the grid power state where it
+	 * is used: as the surplus source in the grid meter mode, or for the supply limit in the PV/
+	 * consumption mode. Without either nothing changes: the PV generation and household consumption
+	 * states are read as before.
 	 *
 	 * @async
 	 */
@@ -1010,27 +1019,70 @@ class go_e_charger extends utils.Adapter {
 			this.log.warn(`Grid meter mode selected, but no grid power object ID configured; using PV generation and house consumption`);
 		}
 		chargeManagerGridMode = resolution.mode;
+		supplyLimitOptions = null;
 		if (chargeManagerGridMode !== "gridMeter") {
 			this.log.debug(`ChargeManager surplus input: PV generation and house consumption`);
-			return;
+			if (!this.config.supplyLimitEnabled) {
+				return;
+			}
+			if (typeof this.config.stateGridPower !== "string" || !this.config.stateGridPower.trim()) {
+				this.log.warn(`Supply limit enabled, but no grid power object ID configured; the supply limit stays off`);
+				return;
+			}
+			const { importThreshold, importMinutes, relaxRate } = SUPPLY_LIMIT_RANGES;
+			supplyLimitOptions = {
+				importThreshold: this.validateBoundedIntConfig(
+					this.config.supplyLimitImportThreshold,
+					DEFAULT_SUPPLY_LIMIT_IMPORT_THRESHOLD,
+					importThreshold[0],
+					importThreshold[1],
+					"supplyLimitImportThreshold",
+				),
+				importMinutes: this.validateBoundedIntConfig(
+					this.config.supplyLimitImportMinutes,
+					DEFAULT_SUPPLY_LIMIT_IMPORT_MINUTES,
+					importMinutes[0],
+					importMinutes[1],
+					"supplyLimitImportMinutes",
+				),
+				relaxRate: this.validateBoundedIntConfig(
+					this.config.supplyLimitRelaxRate,
+					DEFAULT_SUPPLY_LIMIT_RELAX_RATE,
+					relaxRate[0],
+					relaxRate[1],
+					"supplyLimitRelaxRate",
+				),
+			};
 		}
 
 		gridPowerStateId = this.config.stateGridPower.trim();
 		gridMeterOptions = { negate: !!this.config.gridPowerNegate, ackOnly: !!this.config.gridPowerAckOnly };
 		gridPowerMaxAgeSeconds = this.validateBoundedIntConfig(this.config.gridPowerMaxAgeSeconds, 0, 0, 86400, "gridPowerMaxAgeSeconds");
-		this.log.info(
-			`ChargeManager surplus input: grid meter ${gridPowerStateId} (import positive, export negative${gridMeterOptions.negate ? ", negated" : ""}${gridMeterOptions.ackOnly ? ", ack-only" : ""}, max age ${gridPowerMaxAgeSeconds ? `${gridPowerMaxAgeSeconds} s` : "unchecked"})`,
-		);
-		if (this.config.stateHomeSolarPower || this.config.stateHomePowerConsumption) {
-			this.log.info(`Grid meter mode: the configured PV generation and house consumption objects are ignored`);
-		}
-		if (!this.config.subtractSelfConsumption) {
-			this.log.debug(`Grid meter mode: the wallbox power is always added back, the option "charger consumption included" is ignored`);
+		const gridPowerOptions = `import positive, export negative${gridMeterOptions.negate ? ", negated" : ""}${gridMeterOptions.ackOnly ? ", ack-only" : ""}, max age ${gridPowerMaxAgeSeconds ? `${gridPowerMaxAgeSeconds} s` : "unchecked"}`;
+		if (supplyLimitOptions) {
+			this.log.info(
+				`ChargeManager supply limit: grid power ${gridPowerStateId} (${gridPowerOptions}), import above ${supplyLimitOptions.importThreshold} W for ${supplyLimitOptions.importMinutes} min, relaxing by ${supplyLimitOptions.relaxRate} W/min`,
+			);
+		} else {
+			this.log.info(`ChargeManager surplus input: grid meter ${gridPowerStateId} (${gridPowerOptions})`);
+			if (this.config.stateHomeSolarPower || this.config.stateHomePowerConsumption) {
+				this.log.info(`Grid meter mode: the configured PV generation and house consumption objects are ignored`);
+			}
+			if (!this.config.subtractSelfConsumption) {
+				this.log.debug(`Grid meter mode: the wallbox power is always added back, the option "charger consumption included" is ignored`);
+			}
+			if (this.config.supplyLimitEnabled) {
+				this.log.info(`Grid meter mode: the supply limit is not used, a grid import already lowers the surplus`);
+			}
 		}
 
 		try {
 			if (!(await this.getForeignObjectAsync(gridPowerStateId))) {
-				this.log.warn(`Grid power object ${gridPowerStateId} does not exist - ChargeManager will not charge until it delivers values`);
+				this.log.warn(
+					supplyLimitOptions
+						? `Grid power object ${gridPowerStateId} does not exist - the supply limit stays inactive until it delivers values`
+						: `Grid power object ${gridPowerStateId} does not exist - ChargeManager will not charge until it delivers values`,
+				);
 			}
 			this.subscribeForeignStates(gridPowerStateId);
 			this.updateGridMeterSample(await this.getForeignStateAsync(gridPowerStateId), "initial");
@@ -1064,7 +1116,8 @@ class go_e_charger extends utils.Adapter {
 	/**
 	 * Returns the grid power for this ChargeManager cycle, or `null` when there is no usable reading
 	 * (none yet, rejected values only, or older than the configured maximum age). A change of the
-	 * availability is logged once.
+	 * availability is logged once. The grid meter mode stops surplus charging without a reading; the
+	 * supply limit counts it as no grid import.
 	 *
 	 * @returns Grid power in W (import positive, export negative), or `null`
 	 */
@@ -1076,10 +1129,11 @@ class go_e_charger extends utils.Adapter {
 					this.log.info(`Grid power from ${gridPowerStateId} is available again`);
 				}
 			} else {
+				const consequence = supplyLimitOptions ? "the supply limit counts it as no grid import" : "ChargeManager stops surplus charging";
 				this.log.warn(
 					reading.reason === "stale"
-						? `Grid power from ${gridPowerStateId} is older than ${gridPowerMaxAgeSeconds} s - ChargeManager stops surplus charging until it is updated`
-						: `No usable grid power from ${gridPowerStateId}${gridMeterOptions.ackOnly ? " (ack-only)" : ""} - ChargeManager stops surplus charging until it delivers a numeric value`,
+						? `Grid power from ${gridPowerStateId} is older than ${gridPowerMaxAgeSeconds} s - ${consequence} until it is updated`
+						: `No usable grid power from ${gridPowerStateId}${gridMeterOptions.ackOnly ? " (ack-only)" : ""} - ${consequence} until it delivers a numeric value`,
 				);
 			}
 			this.gridMeterReason = reading.reason;
@@ -2337,26 +2391,25 @@ class go_e_charger extends utils.Adapter {
 		// the installation may deliver less than the calculated surplus (inverter ceiling, battery
 		// discharge limit, empty battery); the grid import shows it, see updateSupplyLimit. Only in the
 		// PV/consumption mode: in the grid meter mode an import already lowers the surplus.
-		// Known limit: Ack-only and the maximum age of the grid power apply to the grid meter mode only.
-		if (chargeManagerGridMode !== "gridMeter" && this.config.stateGridPower?.trim()) {
-			const gridImport = negatePowerValue(
-				await this.projectUtils.asyncGetForeignStateVal(this.config.stateGridPower.trim()),
-				!!this.config.gridPowerNegate,
-			);
-			this.log.debug(`Got external state of grid power: ${gridImport} W${this.config.gridPowerNegate ? " (negated)" : ""}`);
+		if (supplyLimitOptions) {
+			const gridImport = this.readGridMeter();
 			const update = updateSupplyLimit(supplyLimitState, {
+				...supplyLimitOptions,
 				gridImport,
 				houseConsumption,
 				chargerPower: fleetChargePower,
 				subtractChargerPower: this.config.subtractSelfConsumption,
 				reservePower: chargeManagerReservePower,
-				maximumFleetPower: served.reduce((sum, iWB) => sum + this.wallboxInfoList[iWB].MaxAmp * PHASE_VOLTAGE * 3, 0),
+				maximumFleetPower: supplyLimitReleasePower(
+					served.map(iWB => this.wallboxInfoList[iWB].MaxAmp),
+					maxAmpTotal,
+				),
 				cycleTimeMs: this.config.cycleTime,
 			});
 			supplyLimitState = update.state;
 			if (update.event === "created") {
 				this.log.info(
-					`ChargeManager: grid import of ${Math.round(Number(gridImport))} W while charging - limiting the supply to ${Math.round(update.state.limit ?? 0)} W`,
+					`ChargeManager: grid import of ${Math.round(gridImport ?? 0)} W while charging - limiting the supply to ${Math.round(update.state.limit ?? 0)} W`,
 				);
 			} else if (update.event === "released") {
 				this.log.info(`ChargeManager: supply limit released`);

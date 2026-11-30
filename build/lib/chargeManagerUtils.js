@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.PHASE_SWITCH_MODE_CHARGER_AUTO = exports.API_V1_STATUS_KEYS = exports.MODEL_STATUS_ACCESS_CONTROL_WAIT = exports.API_DETECT_RETRY_CYCLES = exports.API_V2_ONLY_FILTER_KEYS = exports.RFID_V2_CARD_SLOT_KEYS = exports.API_V2_ONLY_STATUS_KEYS = exports.API_V2_PROBE_KEYS = exports.RFID_V2_FILTER_KEYS = exports.RFID_CARD_SLOTS = exports.LIVE_WALLBOX_STATES = exports.DEMAND_HEADROOM = exports.RECLAIM_DELAY_CYCLES = exports.DEMAND_DEADBAND = exports.MAX_AMP_TOTAL = exports.RELEASE_RETRY_INTERVAL = exports.RELEASE_RETRY_LIMIT = exports.CAR_STATE_FINISHED = exports.IDLE_CHARGE_POWER = exports.IDLE_RELEASE_DELAY_MS = exports.PHASE_MODE_AUTO = exports.FORCE_STATE_ON = exports.FORCE_STATE_OFF = exports.FORCE_STATE_NEUTRAL = exports.DEFAULT_PHASE_TOGGLE_WAIT_MS = exports.SUPPLY_LIMIT_RELAX_W_PER_MIN = exports.GRID_IMPORT_MIN_MS = exports.GRID_IMPORT_CYCLES = exports.GRID_IMPORT_THRESHOLD_W = exports.CURRENT_DEADBAND = exports.PHASE_SWITCH_HYSTERESIS = exports.PHASE_SWITCH_DOWN_DELAY_MS = exports.PHASE_SWITCH_UP_DELAY_MS = exports.PHASE_SWITCH_DELAY_CYCLES = exports.PHASE_VOLTAGE = exports.DEFAULT_MAXIMUM_BATTERY_BONUS = exports.DEFAULT_RESERVE_POWER = exports.SHUTDOWN_DELAY_CYCLES = exports.START_CHARGE_CURRENT = exports.MAX_CHARGE_CURRENT = exports.MIN_CHARGE_CURRENT = void 0;
+exports.PHASE_SWITCH_MODE_CHARGER_AUTO = exports.API_V1_STATUS_KEYS = exports.MODEL_STATUS_ACCESS_CONTROL_WAIT = exports.API_DETECT_RETRY_CYCLES = exports.API_V2_ONLY_FILTER_KEYS = exports.RFID_V2_CARD_SLOT_KEYS = exports.API_V2_ONLY_STATUS_KEYS = exports.API_V2_PROBE_KEYS = exports.RFID_V2_FILTER_KEYS = exports.RFID_CARD_SLOTS = exports.LIVE_WALLBOX_STATES = exports.DEMAND_HEADROOM = exports.RECLAIM_DELAY_CYCLES = exports.DEMAND_DEADBAND = exports.MAX_AMP_TOTAL = exports.RELEASE_RETRY_INTERVAL = exports.RELEASE_RETRY_LIMIT = exports.CAR_STATE_FINISHED = exports.IDLE_CHARGE_POWER = exports.IDLE_RELEASE_DELAY_MS = exports.PHASE_MODE_AUTO = exports.FORCE_STATE_ON = exports.FORCE_STATE_OFF = exports.FORCE_STATE_NEUTRAL = exports.DEFAULT_PHASE_TOGGLE_WAIT_MS = exports.SUPPLY_LIMIT_IMPORT_CYCLES = exports.SUPPLY_LIMIT_RANGES = exports.DEFAULT_SUPPLY_LIMIT_RELAX_RATE = exports.DEFAULT_SUPPLY_LIMIT_IMPORT_MINUTES = exports.DEFAULT_SUPPLY_LIMIT_IMPORT_THRESHOLD = exports.CURRENT_DEADBAND = exports.PHASE_SWITCH_HYSTERESIS = exports.PHASE_SWITCH_DOWN_DELAY_MS = exports.PHASE_SWITCH_UP_DELAY_MS = exports.PHASE_SWITCH_DELAY_CYCLES = exports.PHASE_VOLTAGE = exports.DEFAULT_MAXIMUM_BATTERY_BONUS = exports.DEFAULT_RESERVE_POWER = exports.SHUTDOWN_DELAY_CYCLES = exports.START_CHARGE_CURRENT = exports.MAX_CHARGE_CURRENT = exports.MIN_CHARGE_CURRENT = void 0;
 exports.resolveWallboxCurrentLimits = resolveWallboxCurrentLimits;
 exports.evaluateBatteryAvailability = evaluateBatteryAvailability;
 exports.calculateAvailableSurplusPower = calculateAvailableSurplusPower;
@@ -11,6 +11,7 @@ exports.stepChargeCurrent = stepChargeCurrent;
 exports.updateShutdownDelay = updateShutdownDelay;
 exports.decideChargeManager = decideChargeManager;
 exports.updateSupplyLimit = updateSupplyLimit;
+exports.supplyLimitReleasePower = supplyLimitReleasePower;
 exports.decideChargeManagerFleet = decideChargeManagerFleet;
 exports.decidePhaseSwitch = decidePhaseSwitch;
 exports.chargerPauseMs = chargerPauseMs;
@@ -259,31 +260,43 @@ function decideChargeManager(input) {
         nextState: { currentAmp, shutdownDelay },
     });
 }
-exports.GRID_IMPORT_THRESHOLD_W = 150;
-exports.GRID_IMPORT_CYCLES = 2;
-exports.GRID_IMPORT_MIN_MS = 120000;
-exports.SUPPLY_LIMIT_RELAX_W_PER_MIN = 250;
+exports.DEFAULT_SUPPLY_LIMIT_IMPORT_THRESHOLD = 150;
+exports.DEFAULT_SUPPLY_LIMIT_IMPORT_MINUTES = 2;
+exports.DEFAULT_SUPPLY_LIMIT_RELAX_RATE = 250;
+exports.SUPPLY_LIMIT_RANGES = {
+    importThreshold: [50, 2000],
+    importMinutes: [0, 30],
+    relaxRate: [10, 5000],
+};
+exports.SUPPLY_LIMIT_IMPORT_CYCLES = 2;
 function updateSupplyLimit(previous, input) {
     const gridImport = typeof input.gridImport === "number" && Number.isFinite(input.gridImport) ? input.gridImport : null;
     const measured = Number.isFinite(input.houseConsumption) && Number.isFinite(input.chargerPower);
     const totalDraw = input.subtractChargerPower ? input.houseConsumption : input.houseConsumption + input.chargerPower;
-    const importing = measured && gridImport !== null && gridImport > exports.GRID_IMPORT_THRESHOLD_W && input.chargerPower > 0;
+    const importing = measured && gridImport !== null && gridImport > input.importThreshold && input.chargerPower > 0;
     const previousCycles = Number.isFinite(previous.importCycles) ? Math.max(0, Math.trunc(previous.importCycles)) : 0;
     const importCycles = importing ? previousCycles + 1 : 0;
     const cycleTimeMs = Number.isFinite(input.cycleTimeMs) && input.cycleTimeMs > 0 ? input.cycleTimeMs : 0;
-    const neededCycles = previous.limit === null && cycleTimeMs > 0 ? Math.max(exports.GRID_IMPORT_CYCLES, Math.ceil(exports.GRID_IMPORT_MIN_MS / cycleTimeMs)) : exports.GRID_IMPORT_CYCLES;
+    const neededCycles = previous.limit === null && cycleTimeMs > 0
+        ? Math.max(exports.SUPPLY_LIMIT_IMPORT_CYCLES, Math.ceil((input.importMinutes * 60000) / cycleTimeMs))
+        : exports.SUPPLY_LIMIT_IMPORT_CYCLES;
     if (importing && importCycles >= neededCycles) {
         return { state: { limit: totalDraw - gridImport, importCycles: 0 }, event: previous.limit === null ? "created" : null };
     }
     if (previous.limit === null || importCycles > 0) {
         return { state: { limit: previous.limit, importCycles }, event: null };
     }
-    const limit = previous.limit + (exports.SUPPLY_LIMIT_RELAX_W_PER_MIN * cycleTimeMs) / 60000;
+    const limit = previous.limit + (input.relaxRate * cycleTimeMs) / 60000;
     const otherLoad = totalDraw - input.chargerPower;
     if (measured && Number.isFinite(input.maximumFleetPower) && limit - otherLoad - input.reservePower >= input.maximumFleetPower) {
         return { state: { limit: null, importCycles: 0 }, event: "released" };
     }
     return { state: { limit, importCycles: 0 }, event: null };
+}
+function supplyLimitReleasePower(maximumCurrents, maxAmpTotal) {
+    const fleetAmp = maximumCurrents.reduce((sum, ampere) => sum + (Number.isFinite(ampere) && ampere > 0 ? ampere : 0), 0);
+    const budgetAmp = Number.isFinite(maxAmpTotal) && maxAmpTotal > 0 ? maxAmpTotal : Number.POSITIVE_INFINITY;
+    return Math.min(fleetAmp, budgetAmp) * exports.PHASE_VOLTAGE * 3;
 }
 function decideChargeManagerFleet(shared, participants) {
     let claimedPower = 0;
