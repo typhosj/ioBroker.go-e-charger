@@ -306,6 +306,8 @@ If you enjoyed this project – or are just feeling generous – consider buying
 
 - (typhosj) ChargeManager: optional supply limit for the PV generation and house consumption surplus source (off by default). It lowers the charging current while the house draws from the grid although the calculated surplus looks sufficient, e.g. at the AC limit of a hybrid inverter or the discharge limit of the home battery, and reads the grid power object of the grid meter input (#930)
 - (HombachC) updated @iobroker/testing to 6.3.4
+- (HombachC) updated dependencies
+- (typhosj) ChargeNOW no longer switches itself off when a vehicle has not started charging within 5 minutes of being plugged in, e.g. while it warms up its battery. With "stop when the vehicle stops charging", only a vehicle that has already charged in the session ends ChargeNOW by drawing no power
 
 ### 1.12.2 (2026-11-26)
 
