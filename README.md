@@ -308,6 +308,7 @@ If you enjoyed this project – or are just feeling generous – consider buying
 - (HombachC) updated @iobroker/testing to 6.3.4
 - (HombachC) updated dependencies
 - (typhosj) ChargeNOW no longer switches itself off when a vehicle has not started charging within 5 minutes of being plugged in, e.g. while it warms up its battery. With "withdraw release when the vehicle stops charging", only a vehicle that has already charged in the session ends ChargeNOW by drawing no power
+- (typhosj) an adapter restart no longer resets the ChargeNOW charging current (`Settings.ChargeCurrent`) to the minimum - a running ChargeNOW charge went on at 6 A after the restart until the current was set again
 
 ### 1.12.2 (2026-11-26)
 
